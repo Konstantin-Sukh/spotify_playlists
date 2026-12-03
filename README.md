@@ -4,9 +4,9 @@
 
 ## Как это работает
 
-1. **Четверг, 19:00 МСК (16:00 UTC):** GitHub Actions запускает [`thursday_prompt.yml`](.github/workflows/thursday_prompt.yml) и открывает Issue `Пятничный дроп: кого добавляем?` с лейблом `friday-drop`.
+1. **Четверг, 15:32 МСК (резервный cron в 16:37 МСК / 13:37 UTC):** [`thursday_prompt.yml`](.github/workflows/thursday_prompt.yml) открывает Issue `Пятничный дроп: кого добавляем?` с лейблом `friday-drop` (и пропускает создание, если Issue на сегодня уже есть).
 2. **Вечер четверга:** Вы отправляете в комментарии к Issue общий список свежих релизов (`Артист - Название`).
-3. **Пятница, 09:40–10:00 МСК (06:40 UTC):** GitHub Actions запускает [`friday_release.yml`](.github/workflows/friday_release.yml):
+3. **Пятница, 09:45 МСК (резервный cron в 10:47 МСК / 07:47 UTC):** GitHub Actions запускает [`friday_release.yml`](.github/workflows/friday_release.yml):
    - Передает **только текст комментариев** в Gemini (`gemini-3.5-flash-lite` со Structured Outputs и цепочкой резервных моделей) — если вы отправили сразу несколько списков, они объединяются в один уникальный список без дубликатов (включая оба варианта написания для двуязычных имен, например `Хаски` / `Husky`).
    - Загружает артистов из **«Любимых треков»** Spotify (с кэшем на 72 часа `LIKED_CACHE_TTL_HOURS=72`, минимум `MIN_LIKED_TRACKS=1` лайкнутый трек) и оставляет пересечение с четверговым списком.
    - Собирает свежие синглы, альбомы и фиты (`include_groups="single"`, `"album"`, `"appears_on"`) за последние 6 дней (UTC), пропуская сборники и релизы, где больше 4 треков (`MAX_TRACKS_PER_RELEASE=4`).

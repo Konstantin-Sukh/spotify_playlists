@@ -2,8 +2,8 @@ name: Thursday Artist Prompt
 
 on:
   schedule:
-    # Every Thursday at 16:00 UTC (19:00 MSK)
-    - cron: "0 16 * * 4"
+    # Backup 1h after cron-job.org (15:32 MSK -> 16:37 MSK / 13:37 UTC)
+    - cron: "37 13 * * 4"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,41 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const labelName = "friday-drop";
+
+            if (context.eventName === "schedule") {
+              const openIssues = await github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: "open",
+                labels: labelName,
+                per_page: 5,
+              });
+              const hasOpenIssue = openIssues.data.some((i) => !i.pull_request);
+              if (hasOpenIssue) {
+                core.info("Open friday-drop issue already exists. Skipping duplicate creation.");
+                core.setOutput("created", "false");
+                return;
+              }
+
+              const startOfToday = new Date();
+              startOfToday.setUTCHours(0, 0, 0, 0);
+              const recentIssues = await github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: "all",
+                labels: labelName,
+                since: startOfToday.toISOString(),
+                per_page: 5,
+              });
+              const createdToday = recentIssues.data.some(
+                (i) => !i.pull_request && new Date(i.created_at) >= startOfToday
+              );
+              if (createdToday) {
+                core.info("friday-drop issue was already created today. Skipping.");
+                core.setOutput("created", "false");
+                return;
+              }
+            }
 
             try {
               await github.rest.issues.getLabel({ owner, repo, name: labelName });
@@ -53,10 +88,11 @@ jobs:
               labels: [labelName],
             });
 
+            core.setOutput("created", "true");
             core.setOutput("issue_url", issue.html_url);
 
       - name: Send ntfy push notification
-        if: env.NTFY_TOPIC != ''
+        if: steps.create-issue.outputs.created == 'true' && env.NTFY_TOPIC != ''
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           ISSUE_URL: ${{ steps.create-issue.outputs.issue_url }}
