@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable
 
 import spotipy
 from spotipy.cache_handler import MemoryCacheHandler
@@ -12,8 +15,13 @@ from spotipy.oauth2 import SpotifyOAuth
 
 from friday_drop.models import TrackCandidate
 
+logger = logging.getLogger(__name__)
+
 SCOPES = "playlist-modify-public playlist-modify-private user-library-read"
 PLAYLIST_BATCH_SIZE = 100
+DEFAULT_REQUEST_DELAY_SECONDS = 0.25
+MAX_RATE_LIMIT_WAIT_SECONDS = 15.0
+RETRYABLE_SERVER_STATUSES = {500, 502, 503, 504}
 
 
 class SpotifyClient:
@@ -26,9 +34,13 @@ class SpotifyClient:
         refresh_token: str,
         redirect_uri: str = "http://127.0.0.1:8888/callback",
         sp: spotipy.Spotify | None = None,
+        request_delay_seconds: float | None = None,
     ) -> None:
         if sp is not None:
             self._sp = sp
+            self._request_delay_seconds = (
+                0.0 if request_delay_seconds is None else request_delay_seconds
+            )
         else:
             cache_handler = MemoryCacheHandler()
             oauth = SpotifyOAuth(
@@ -42,18 +54,23 @@ class SpotifyClient:
             self._sp = spotipy.Spotify(
                 auth_manager=oauth,
                 requests_timeout=15,
-                status_forcelist=(500, 502, 503, 504),
-                retries=2,
-                status_retries=2,
+                retries=0,
+                status_retries=0,
             )
+            self._request_delay_seconds = (
+                DEFAULT_REQUEST_DELAY_SECONDS
+                if request_delay_seconds is None
+                else request_delay_seconds
+            )
+        self._has_called = False
 
     def search_artist(self, name: str) -> tuple[str, str] | None:
         """Search Spotify for an artist and return (artist_id, canonical_name) or None."""
-        response = self._sp.search(q=f"artist:{name}", type="artist", limit=5)
+        response = self._call(self._sp.search, q=f"artist:{name}", type="artist", limit=5)
         items = response.get("artists", {}).get("items", [])
         if not items:
             # Fallback to broader search if strict artist: filter returns nothing
-            response = self._sp.search(q=name, type="artist", limit=5)
+            response = self._call(self._sp.search, q=name, type="artist", limit=5)
             items = response.get("artists", {}).get("items", [])
 
         if not items:
@@ -79,7 +96,11 @@ class SpotifyClient:
 
         while True:
             try:
-                page = self._sp.current_user_saved_tracks(limit=limit, offset=offset)
+                page = self._call(
+                    self._sp.current_user_saved_tracks,
+                    limit=limit,
+                    offset=offset,
+                )
             except SpotifyException as exc:
                 if exc.http_status == 400 and limit > 10:
                     limit = 10
@@ -165,7 +186,8 @@ class SpotifyClient:
         description: str = "Свежие релизы за последние 6 дней, собранные агентом Friday Drop.",
     ) -> str:
         """Create a Spotify playlist and add tracks in batches. Returns the playlist URL."""
-        playlist = self._sp.current_user_playlist_create(
+        playlist = self._call(
+            self._sp.current_user_playlist_create,
             name=name,
             public=public,
             description=description,
@@ -174,7 +196,7 @@ class SpotifyClient:
 
         for idx in range(0, len(track_uris), PLAYLIST_BATCH_SIZE):
             batch = track_uris[idx : idx + PLAYLIST_BATCH_SIZE]
-            self._sp.playlist_add_items(playlist_id, batch)
+            self._call(self._sp.playlist_add_items, playlist_id, batch)
 
         return playlist["external_urls"]["spotify"]
 
@@ -187,15 +209,16 @@ class SpotifyClient:
         limit = 10
 
         groups = (
-            ("single", 2, True),
+            ("single", 1, True),
             ("album", 1, True),
-            ("appears_on", 5, False),
+            ("appears_on", 2, False),
         )
         for include_group, max_pages, stop_when_no_recent in groups:
             is_appears_on = include_group == "appears_on"
             offset = 0
             for _ in range(max_pages):
-                page = self._sp.artist_albums(
+                page = self._call(
+                    self._sp.artist_albums,
                     artist_id,
                     include_groups=include_group,
                     limit=limit,
@@ -234,7 +257,7 @@ class SpotifyClient:
         limit = 50
 
         while True:
-            page = self._sp.album_tracks(album_id, limit=limit, offset=offset)
+            page = self._call(self._sp.album_tracks, album_id, limit=limit, offset=offset)
             items = page.get("items", [])
             if not items:
                 break
@@ -244,6 +267,53 @@ class SpotifyClient:
             offset += limit
 
         return tracks
+
+    def _call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Invoke a Spotipy method with polite pacing and bounded retries."""
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            if self._has_called and self._request_delay_seconds > 0:
+                time.sleep(self._request_delay_seconds)
+            self._has_called = True
+
+            try:
+                return fn(*args, **kwargs)
+            except SpotifyException as exc:
+                if exc.http_status == 429:
+                    retry_after = _parse_retry_after(exc.headers)
+                    if (
+                        retry_after is not None
+                        and retry_after <= MAX_RATE_LIMIT_WAIT_SECONDS
+                        and attempt < max_attempts - 1
+                    ):
+                        wait = retry_after + 0.5
+                        logger.warning("Spotify 429, жду %.1f сек и повторяю...", wait)
+                        time.sleep(wait)
+                        continue
+                    logger.error(
+                        "Spotify rate limit (429), Retry-After=%s сек. Прерываем без ожидания.",
+                        retry_after,
+                    )
+                    raise
+
+                if exc.http_status in RETRYABLE_SERVER_STATUSES and attempt < max_attempts - 1:
+                    logger.warning("Spotify %s, повтор через 2 сек...", exc.http_status)
+                    time.sleep(2.0)
+                    continue
+                raise
+
+
+def _parse_retry_after(headers: dict[str, Any] | None) -> float | None:
+    """Extract numeric Retry-After header in seconds, if present."""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_release_date(raw_date: str, precision: str) -> date | None:

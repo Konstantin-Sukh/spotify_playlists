@@ -13,6 +13,7 @@ permissions:
 jobs:
   build-playlist:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,8 +29,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install .
 
-      - name: Restore and save Liked Songs artist cache
-        uses: actions/cache@v4
+      - name: Restore Liked Songs artist cache
+        uses: actions/cache/restore@v4
         with:
           path: .cache/liked_artists.json
           key: liked-artists-${{ github.run_id }}
@@ -46,3 +47,10 @@ jobs:
           SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: friday-drop
+
+      - name: Save Liked Songs artist cache
+        if: always() && hashFiles('.cache/liked_artists.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/liked_artists.json
+          key: liked-artists-${{ github.run_id }}

@@ -1,8 +1,9 @@
 """Tests for SpotifyClient."""
 
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import pytest
 from spotipy.exceptions import SpotifyException
 
 from friday_drop.spotify_client import SpotifyClient
@@ -253,3 +254,30 @@ def test_get_recent_tracks_queries_singles_albums_and_appears_on() -> None:
     assert [t.name for t in tracks] == ["Божья коровка", "Joint Track"]
     groups = [c.kwargs["include_groups"] for c in mock_sp.artist_albums.call_args_list]
     assert groups == ["single", "album", "appears_on"]
+
+
+def test_spotify_client_retries_short_429_and_aborts_long_429() -> None:
+    mock_sp = MagicMock()
+    short_429 = SpotifyException(http_status=429, code=-1, msg="Rate limit", headers={"Retry-After": "2"})
+    long_429 = SpotifyException(http_status=429, code=-1, msg="Rate limit", headers={"Retry-After": "74379"})
+    mock_sp.search.side_effect = [short_429, {"artists": {"items": [{"id": "1", "name": "Muse"}]}}]
+
+    client = SpotifyClient(
+        client_id="id",
+        client_secret="secret",
+        refresh_token="refresh",
+        sp=mock_sp,
+        request_delay_seconds=0.0,
+    )
+
+    with patch("friday_drop.spotify_client.time.sleep") as mock_sleep:
+        assert client.search_artist("Muse") == ("1", "Muse")
+    mock_sleep.assert_called_once_with(2.5)
+
+    mock_sp.search.side_effect = [long_429]
+    with (
+        patch("friday_drop.spotify_client.time.sleep") as mock_sleep,
+        pytest.raises(SpotifyException),
+    ):
+        client.search_artist("Muse")
+    mock_sleep.assert_not_called()
