@@ -133,6 +133,8 @@ def test_pipeline_intersects_issue_singles_with_liked_artists() -> None:
         lookback_days=6,
         now_utc=now_utc,
         max_tracks_per_release=4,
+        include_albums=False,
+        appears_on_max_pages=1,
     )
     sp.search_artist.assert_not_called()
     sp.create_playlist.assert_called_once_with(

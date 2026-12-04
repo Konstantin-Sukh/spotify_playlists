@@ -249,11 +249,34 @@ def test_get_recent_tracks_queries_singles_albums_and_appears_on() -> None:
         sp=mock_sp,
     )
     now_utc = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
-    tracks = client.get_recent_tracks("husky_id", "Husky", lookback_days=6, now_utc=now_utc)
+    tracks = client.get_recent_tracks(
+        "husky_id",
+        "Husky",
+        lookback_days=6,
+        now_utc=now_utc,
+        include_albums=True,
+        appears_on_max_pages=1,
+    )
 
     assert [t.name for t in tracks] == ["Божья коровка", "Joint Track"]
     groups = [c.kwargs["include_groups"] for c in mock_sp.artist_albums.call_args_list]
     assert groups == ["single", "album", "appears_on"]
+
+
+def test_get_recent_tracks_skips_albums_group_by_default() -> None:
+    mock_sp = MagicMock()
+    mock_sp.artist_albums.return_value = {"items": [], "next": None}
+    client = SpotifyClient(
+        client_id="id",
+        client_secret="secret",
+        refresh_token="refresh",
+        sp=mock_sp,
+    )
+    now_utc = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
+    client.get_recent_tracks("husky_id", "Husky", lookback_days=6, now_utc=now_utc)
+
+    groups = [c.kwargs["include_groups"] for c in mock_sp.artist_albums.call_args_list]
+    assert groups == ["single", "appears_on"]
 
 
 def test_spotify_client_retries_short_429_and_aborts_long_429() -> None:

@@ -166,6 +166,8 @@ def run_pipeline(
             lookback_days=settings.lookback_days,
             now_utc=current_utc,
             max_tracks_per_release=settings.max_tracks_per_release,
+            include_albums=settings.include_albums,
+            appears_on_max_pages=settings.appears_on_max_pages,
         )
         if artist_tracks:
             matched_artists.append(canonical_name)

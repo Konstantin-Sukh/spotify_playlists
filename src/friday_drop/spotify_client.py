@@ -140,13 +140,20 @@ class SpotifyClient:
         lookback_days: int = 6,
         now_utc: datetime | None = None,
         max_tracks_per_release: int = 4,
+        include_albums: bool = False,
+        appears_on_max_pages: int = 1,
     ) -> list[TrackCandidate]:
         """Collect tracks from artist's releases within lookback_days (UTC)."""
         current_utc = now_utc or datetime.now(timezone.utc)
         cutoff_date = current_utc.date() - timedelta(days=lookback_days)
 
         tracks: list[TrackCandidate] = []
-        recent_albums = self._fetch_recent_albums(artist_id, cutoff_date)
+        recent_albums = self._fetch_recent_albums(
+            artist_id,
+            cutoff_date,
+            include_albums=include_albums,
+            appears_on_max_pages=appears_on_max_pages,
+        )
 
         for album, is_appears_on in recent_albums:
             total_tracks = album.get("total_tracks")
@@ -201,18 +208,23 @@ class SpotifyClient:
         return playlist["external_urls"]["spotify"]
 
     def _fetch_recent_albums(
-        self, artist_id: str, cutoff_date: date
+        self,
+        artist_id: str,
+        cutoff_date: date,
+        include_albums: bool = False,
+        appears_on_max_pages: int = 1,
     ) -> list[tuple[dict, bool]]:
-        """Fetch artist singles, albums, and appears_on releases on or after cutoff_date."""
+        """Fetch artist singles (and optionally albums / appears_on) on or after cutoff_date."""
         recent: list[tuple[dict, bool]] = []
         seen_ids: set[str] = set()
         limit = 10
 
-        groups = (
-            ("single", 1, True),
-            ("album", 1, True),
-            ("appears_on", 2, False),
-        )
+        groups: list[tuple[str, int, bool]] = [("single", 1, True)]
+        if include_albums:
+            groups.append(("album", 1, True))
+        if appears_on_max_pages > 0:
+            groups.append(("appears_on", appears_on_max_pages, False))
+
         for include_group, max_pages, stop_when_no_recent in groups:
             is_appears_on = include_group == "appears_on"
             offset = 0
