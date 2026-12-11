@@ -32,3 +32,4 @@ class PlaylistSummary(BaseModel):
     no_releases_artists: list[str] = Field(default_factory=list)
     not_found_artists: list[str] = Field(default_factory=list)
     skipped_not_liked_count: int = 0
+    rate_limited_artists_count: int = 0

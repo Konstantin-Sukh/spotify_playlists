@@ -276,7 +276,7 @@ def test_get_recent_tracks_skips_albums_group_by_default() -> None:
     client.get_recent_tracks("husky_id", "Husky", lookback_days=6, now_utc=now_utc)
 
     groups = [c.kwargs["include_groups"] for c in mock_sp.artist_albums.call_args_list]
-    assert groups == ["single", "appears_on"]
+    assert groups == ["single"]
 
 
 def test_spotify_client_retries_short_429_and_aborts_long_429() -> None:

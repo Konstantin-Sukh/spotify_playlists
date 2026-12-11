@@ -5,12 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from spotipy.exceptions import SpotifyException
+
 from friday_drop.config import Settings
 from friday_drop.models import PlaylistSummary, TrackCandidate
 from friday_drop.pipeline import (
     format_report,
     load_liked_artists,
     normalize_artist_name,
+    refresh_liked_cache,
     run_pipeline,
     send_ntfy_notification,
 )
@@ -134,7 +137,7 @@ def test_pipeline_intersects_issue_singles_with_liked_artists() -> None:
         now_utc=now_utc,
         max_tracks_per_release=4,
         include_albums=False,
-        appears_on_max_pages=1,
+        appears_on_max_pages=0,
     )
     sp.search_artist.assert_not_called()
     sp.create_playlist.assert_called_once_with(
@@ -198,3 +201,66 @@ def test_load_liked_artists_uses_fresh_cache_and_refreshes_when_expired(tmp_path
     third = load_liked_artists(sp, min_tracks=1, cache_path=str(cache_file), cache_ttl_hours=72, now_utc=t2)
     assert third == [("a1", "Husky"), ("a2", "Muse")]
     assert sp.get_liked_artists.call_count == 2
+
+
+def test_pipeline_creates_partial_playlist_when_429_hits_midway() -> None:
+    issue = SimpleNamespace(number=45)
+    gh = MagicMock()
+    gh.find_open_issue.return_value = issue
+    gh.get_issue_comments.return_value = ["Husky\nMuse"]
+
+    ai = MagicMock()
+    ai.parse_comments.return_value = ["Husky", "Muse"]
+
+    sp = MagicMock()
+    sp.get_liked_artists.return_value = [("a1", "Husky"), ("a2", "Muse")]
+    sp.get_recent_tracks.side_effect = [
+        [
+            TrackCandidate(
+                uri="spotify:track:bk",
+                name="Божья коровка",
+                artist_name="Husky",
+                album_name="Божья коровка",
+                release_date="2026-12-10",
+            )
+        ],
+        SpotifyException(http_status=429, code=-1, msg="Rate limit"),
+    ]
+    sp.create_playlist.return_value = "https://open.spotify.com/playlist/partial"
+
+    now_utc = datetime(2026, 12, 11, 6, 45, tzinfo=timezone.utc)
+    result = run_pipeline(
+        _make_settings(),
+        github_client=gh,
+        ai_parser=ai,
+        spotify_client=sp,
+        now_utc=now_utc,
+    )
+
+    assert result is not None
+    assert result.playlist_url == "https://open.spotify.com/playlist/partial"
+    assert result.track_count == 1
+    assert result.rate_limited_artists_count == 1
+    gh.close_issue_with_report.assert_called_once()
+    report = gh.close_issue_with_report.call_args[0][1]
+    assert "Ограничение Spotify API (429), не проверено артистов:** 1" in report
+
+
+def test_refresh_liked_cache_writes_cache_file(tmp_path: Path) -> None:
+    cache_file = tmp_path / "liked_artists.json"
+    settings = Settings(
+        github_token="ghp_test",
+        github_repository="owner/repo",
+        gemini_api_key="gemini_test",
+        spotify_client_id="sp_id",
+        spotify_client_secret="sp_secret",
+        spotify_refresh_token="sp_refresh",
+        liked_cache_path=str(cache_file),
+        liked_cache_ttl_hours=72,
+    )
+    sp = MagicMock()
+    sp.get_liked_artists.return_value = [("a1", "Husky")]
+
+    count = refresh_liked_cache(settings, spotify_client=sp)
+    assert count == 1
+    assert cache_file.exists()

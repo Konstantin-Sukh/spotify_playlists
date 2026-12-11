@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import re
@@ -9,6 +10,8 @@ import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from spotipy.exceptions import SpotifyException
 
 from friday_drop.ai_parser import ArtistAIParser
 from friday_drop.config import Settings
@@ -33,11 +36,13 @@ def load_liked_artists(
     cache_path: str,
     cache_ttl_hours: int,
     now_utc: datetime,
+    force_refresh: bool = False,
 ) -> list[tuple[str, str]]:
     """Load liked artists from local cache if fresh, otherwise fetch and cache."""
-    path = Path(cache_path) if cache_path and cache_ttl_hours > 0 else None
+    should_use_cache = bool(cache_path) and (cache_ttl_hours > 0 or force_refresh)
+    path = Path(cache_path) if should_use_cache else None
 
-    if path is not None and path.exists():
+    if path is not None and not force_refresh and cache_ttl_hours > 0 and path.exists():
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             updated_at = datetime.fromisoformat(payload["updated_at"])
@@ -73,6 +78,30 @@ def load_liked_artists(
             logger.warning("Не удалось сохранить кэш %s: %s", path, exc)
 
     return artists
+
+
+def refresh_liked_cache(
+    settings: Settings,
+    spotify_client: SpotifyClient | None = None,
+    now_utc: datetime | None = None,
+) -> int:
+    """Force-refresh the Liked Songs artist cache without running the full pipeline."""
+    sp = spotify_client or SpotifyClient(
+        client_id=settings.spotify_client_id,
+        client_secret=settings.spotify_client_secret,
+        refresh_token=settings.spotify_refresh_token,
+        redirect_uri=settings.spotify_redirect_uri,
+    )
+    current_utc = now_utc or datetime.now(timezone.utc)
+    artists = load_liked_artists(
+        sp=sp,
+        min_tracks=settings.min_liked_tracks,
+        cache_path=settings.liked_cache_path,
+        cache_ttl_hours=settings.liked_cache_ttl_hours,
+        now_utc=current_utc,
+        force_refresh=True,
+    )
+    return len(artists)
 
 
 def run_pipeline(
@@ -156,24 +185,67 @@ def run_pipeline(
     )
 
     candidates: list[TrackCandidate] = []
+    matched_set: set[str] = set()
     matched_artists: list[str] = []
     no_releases_artists: list[str] = []
+    rate_limited_artists_count = 0
 
-    for artist_id, canonical_name in artists_to_check:
-        artist_tracks = sp.get_recent_tracks(
-            artist_id=artist_id,
-            artist_name=canonical_name,
-            lookback_days=settings.lookback_days,
-            now_utc=current_utc,
-            max_tracks_per_release=settings.max_tracks_per_release,
-            include_albums=settings.include_albums,
-            appears_on_max_pages=settings.appears_on_max_pages,
-        )
+    for idx, (artist_id, canonical_name) in enumerate(artists_to_check):
+        try:
+            artist_tracks = sp.get_recent_tracks(
+                artist_id=artist_id,
+                artist_name=canonical_name,
+                lookback_days=settings.lookback_days,
+                now_utc=current_utc,
+                max_tracks_per_release=settings.max_tracks_per_release,
+                include_albums=settings.include_albums,
+                appears_on_max_pages=0,
+            )
+        except SpotifyException as exc:
+            if exc.http_status == 429:
+                rate_limited_artists_count = len(artists_to_check) - idx
+                logger.warning(
+                    "Достигнут rate limit Spotify (429) на %s. "
+                    "Собираем плейлист из уже найденных треков (пропущено артистов: %d).",
+                    canonical_name,
+                    rate_limited_artists_count,
+                )
+                break
+            raise
+
         if artist_tracks:
+            matched_set.add(artist_id)
             matched_artists.append(canonical_name)
             candidates.extend(artist_tracks)
         else:
             no_releases_artists.append(canonical_name)
+
+    if settings.appears_on_max_pages > 0 and rate_limited_artists_count == 0:
+        for artist_id, canonical_name in artists_to_check:
+            try:
+                feat_tracks = sp.get_recent_tracks(
+                    artist_id=artist_id,
+                    artist_name=canonical_name,
+                    lookback_days=settings.lookback_days,
+                    now_utc=current_utc,
+                    max_tracks_per_release=settings.max_tracks_per_release,
+                    include_singles=False,
+                    include_albums=False,
+                    appears_on_max_pages=settings.appears_on_max_pages,
+                )
+            except SpotifyException as exc:
+                if exc.http_status == 429:
+                    logger.warning("Достигнут rate limit Spotify (429) на этапе appears_on.")
+                    break
+                raise
+
+            if feat_tracks:
+                candidates.extend(feat_tracks)
+                if artist_id not in matched_set:
+                    matched_set.add(artist_id)
+                    matched_artists.append(canonical_name)
+                    if canonical_name in no_releases_artists:
+                        no_releases_artists.remove(canonical_name)
 
     filtered_tracks = filter_tracks(candidates)
     playlist_name = f"Friday Drop — {current_utc.strftime('%d.%m.%Y')}"
@@ -194,6 +266,7 @@ def run_pipeline(
         matched_artists=matched_artists,
         no_releases_artists=no_releases_artists,
         skipped_not_liked_count=skipped_not_liked_count,
+        rate_limited_artists_count=rate_limited_artists_count,
     )
     report = format_report(summary, lookback_days=settings.lookback_days)
     gh.close_issue_with_report(issue, report)
@@ -236,6 +309,11 @@ def format_report(summary: PlaylistSummary, lookback_days: int = 6) -> str:
         lines.append(
             f"- **Нет в «Любимых треках» (пропущено):** {summary.skipped_not_liked_count}"
         )
+    if summary.rate_limited_artists_count:
+        lines.append(
+            f"- **Ограничение Spotify API (429), не проверено артистов:** "
+            f"{summary.rate_limited_artists_count}"
+        )
 
     return "\n".join(lines)
 
@@ -274,14 +352,26 @@ def send_ntfy_notification(topic: str, summary: PlaylistSummary) -> None:
         logger.warning("Не удалось отправить уведомление в ntfy: %s", exc)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """CLI entry point for Friday Drop."""
+    parser = argparse.ArgumentParser(description="Friday Drop Spotify playlist builder.")
+    parser.add_argument(
+        "--refresh-cache",
+        action="store_true",
+        help="Only refresh the Liked Songs artist cache and exit.",
+    )
+    args = parser.parse_args(argv)
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     settings = Settings()
-    run_pipeline(settings)
+    if args.refresh_cache:
+        count = refresh_liked_cache(settings)
+        logger.info("Кэш «Любимых треков» обновлен: %d артистов.", count)
+    else:
+        run_pipeline(settings)
 
 
 if __name__ == "__main__":

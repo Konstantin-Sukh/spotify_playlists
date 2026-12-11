@@ -141,7 +141,8 @@ class SpotifyClient:
         now_utc: datetime | None = None,
         max_tracks_per_release: int = 4,
         include_albums: bool = False,
-        appears_on_max_pages: int = 1,
+        appears_on_max_pages: int = 0,
+        include_singles: bool = True,
     ) -> list[TrackCandidate]:
         """Collect tracks from artist's releases within lookback_days (UTC)."""
         current_utc = now_utc or datetime.now(timezone.utc)
@@ -151,6 +152,7 @@ class SpotifyClient:
         recent_albums = self._fetch_recent_albums(
             artist_id,
             cutoff_date,
+            include_singles=include_singles,
             include_albums=include_albums,
             appears_on_max_pages=appears_on_max_pages,
         )
@@ -211,15 +213,18 @@ class SpotifyClient:
         self,
         artist_id: str,
         cutoff_date: date,
+        include_singles: bool = True,
         include_albums: bool = False,
-        appears_on_max_pages: int = 1,
+        appears_on_max_pages: int = 0,
     ) -> list[tuple[dict, bool]]:
         """Fetch artist singles (and optionally albums / appears_on) on or after cutoff_date."""
         recent: list[tuple[dict, bool]] = []
         seen_ids: set[str] = set()
         limit = 10
 
-        groups: list[tuple[str, int, bool]] = [("single", 1, True)]
+        groups: list[tuple[str, int, bool]] = []
+        if include_singles:
+            groups.append(("single", 1, True))
         if include_albums:
             groups.append(("album", 1, True))
         if appears_on_max_pages > 0:
